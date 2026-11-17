@@ -17,8 +17,10 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
-UPLOAD_DIR = Path("/app/data/uploads")
-TILESET_DIR = Path("/app/data/tilesets")
+BASE_DATA_DIR = Path(os.getenv("DATA_DIR", "./data"))
+UPLOAD_DIR = BASE_DATA_DIR / "uploads"
+TILESET_DIR = BASE_DATA_DIR / "tilesets"
+
 UPLOAD_DIR.mkdir(parents=True, exist_ok=True)
 TILESET_DIR.mkdir(parents=True, exist_ok=True)
 

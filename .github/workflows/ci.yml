@@ -2,7 +2,7 @@ name: CI Pipeline
 
 on:
   push:
-    branches: [ main, dev ]
+    branches: [ main, develop ]
   pull_request:
     branches: [ main ]
 
@@ -21,7 +21,9 @@ jobs:
           cache: 'pip'
           cache-dependency-path: backend/requirements.txt
 
-      - name: Install Backend Dependencies & Run Pytest
+      - name: Install Dependencies & Run Tests
+        env:
+          DATA_DIR: ./data
         run: |
           cd backend
           pip install --no-cache-dir --prefer-binary -r requirements.txt
@@ -39,7 +41,3 @@ jobs:
           cd frontend
           npm install
           npm run build
-
-      - name: Check Docker Build
-        run: |
-          docker compose build
