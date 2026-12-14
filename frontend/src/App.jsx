@@ -1,5 +1,14 @@
 import React, { useEffect, useRef, useState } from 'react';
 import * as Cesium from 'cesium';
+import { describeCloudError, uploadCloud, validateCloudFile, waitForCloud } from './cloudUpload';
+import PointMoveControls from './PointMoveControls';
+import PointGroupControls from './PointGroupControls';
+import { nearestPntsPoint } from './pointMove';
+import { collectGroupPoints, insideRadius, transformGroup } from './pointGroup';
+import {
+  DEFAULT_POINT_SIZE, POINT_SIZES, editCloud, focusTileset, pointStyle, resetCloudEdits, undoCloudEdit,
+  updateCloud, visiblePointCount,
+} from './cloudScene';
 
 Cesium.Ion.defaultAccessToken = 'eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJqdGkiOiIwZjE0YjBiYy1iNjZiLTQ5ZWQtOTBmOS0yODQxZjYyMGQ0ZGIiLCJpZCI6MjY5MDcsImlhdCI6MTcxMzQzOTMxMH0.O4RDeS46mL3ABENB4wHIbiFPdCj8ze1xYPUrDrRVs1Y';
 
@@ -9,6 +18,9 @@ export default function App() {
   const cesiumContainer = useRef(null);
   const viewerRef = useRef(null);
   const handlerRef = useRef(null);
+  const fileInput = useRef(null);
+  const uploadRequest = useRef(null);
+  const errorDialog = useRef(null);
 
   // Список облаков. Теперь каждое облако хранит СВОИ удаленные и перекрашенные точки
   // { id, name, tileset, visible, color, pointCount, heightOffset, deletedSpots: [], coloredSpots: [], history: [] }
@@ -18,6 +30,15 @@ export default function App() {
   const [file, setFile] = useState(null);
   const [statusMsg, setStatusMsg] = useState("");
   const [isLoading, setIsLoading] = useState(false);
+  const [fileError, setFileError] = useState("");
+  const [uploadError, setUploadError] = useState(null);
+  const [progress, setProgress] = useState(null);
+
+  useEffect(() => () => uploadRequest.current?.abort(), []);
+
+  useEffect(() => {
+    if (uploadError) errorDialog.current?.showModal();
+  }, [uploadError]);
 
   // Режим редактирования
   const [editMode, setEditMode] = useState(false);
@@ -25,6 +46,8 @@ export default function App() {
   const [editAction, setEditAction] = useState("delete");
   const [brushRadius, setBrushRadius] = useState(3.0);
   const [brushColor, setBrushColor] = useState("#ff0000");
+  const [selectedPoint, setSelectedPoint] = useState(null);
+  const [selectedGroup, setSelectedGroup] = useState(null);
 
   // Инициализация глобуса
   useEffect(() => {
@@ -54,11 +77,14 @@ export default function App() {
     viewer.scene.skyAtmosphere.show = true;
 
     Cesium.createWorldTerrainAsync({ requestVertexNormals: true })
-      .then(terrain => { viewer.terrainProvider = terrain; })
+      .then(terrain => { if (!viewer.isDestroyed()) viewer.terrainProvider = terrain; })
       .catch(e => console.warn("Terrain error:", e));
 
     Cesium.createOsmBuildingsAsync()
-      .then(buildings => { viewer.scene.primitives.add(buildings); })
+      .then(buildings => {
+        if (viewer.isDestroyed()) buildings.destroy();
+        else viewer.scene.primitives.add(buildings);
+      })
       .catch(e => console.warn("Buildings error:", e));
 
     viewerRef.current = viewer;
@@ -70,8 +96,9 @@ export default function App() {
     };
   }, []);
 
-  const getFrontPointPosition = (viewer, screenPosition) => {
-    let closestCartesian = null;
+  const getFrontPointPosition = (viewer, screenPosition, cloud) => {
+    if (!viewer.scene.pickPositionSupported) return undefined;
+    let closestPoint = null;
     let minDistance = Infinity;
     const cameraPos = viewer.camera.positionWC;
 
@@ -84,54 +111,78 @@ export default function App() {
 
     for (const off of offsets) {
       const samplePos = new Cesium.Cartesian2(screenPosition.x + off.x, screenPosition.y + off.y);
-      const pos = viewer.scene.pickPosition(samplePos);
+      const picked = viewer.scene.pick(samplePos, 1, 1);
+      const marker = picked?.id?.cloudId === cloud.id ? picked.id.marker : undefined;
+      if (picked?.primitive !== cloud.tileset && !marker) continue;
+      const pos = marker ? Cesium.Matrix4.multiplyByPoint(cloud.tileset.modelMatrix, marker.destination, new Cesium.Cartesian3())
+        : viewer.scene.pickPosition(samplePos);
       if (Cesium.defined(pos)) {
         const dist = Cesium.Cartesian3.distance(cameraPos, pos);
         if (dist < minDistance) {
           minDistance = dist;
-          closestCartesian = pos;
+          closestPoint = { position: pos, content: picked.content, marker };
         }
       }
     }
 
-    if (!closestCartesian) {
-      const ray = viewer.camera.getPickRay(screenPosition);
-      closestCartesian = viewer.scene.pickPosition(screenPosition) || viewer.scene.globe.pick(ray, viewer.scene);
+    return closestPoint;
+  };
+
+  const updateCloudShaderStyle = (cloud) => {
+    const toWorld = (point) => Cesium.Matrix4.multiplyByPoint(cloud.tileset.modelMatrix, point, new Cesium.Cartesian3());
+    const transformSpot = (spot) => ({ ...spot, ...toWorld(spot) });
+    const movedPoints = cloud.movedPoints?.map(move => ({
+      local: move.local,
+      world: toWorld(move.origin),
+    }));
+    cloud.tileset.style = new Cesium.Cesium3DTileStyle(pointStyle({
+      ...cloud,
+      movedPoints,
+      deletedSpots: cloud.deletedSpots.map(transformSpot),
+      coloredSpots: cloud.coloredSpots.map(transformSpot),
+      groupRegions: cloud.groupRegions?.map(transformSpot),
+    }));
+  };
+
+  useEffect(() => {
+    const viewer = viewerRef.current;
+    if (!viewer || !clouds.some(cloud => cloud.visible && (cloud.movedPoints?.length || cloud.groupPoints?.length))) return;
+    const markers = viewer.scene.primitives.add(new Cesium.PointPrimitiveCollection({ blendOption: Cesium.BlendOption.OPAQUE }));
+    for (const cloud of clouds) {
+      if (!cloud.visible) continue;
+      for (const move of [...(cloud.movedPoints ?? []), ...(cloud.groupPoints ?? [])]) {
+        if (move.hidden) continue;
+        markers.add({
+          id: { cloudId: cloud.id, marker: move },
+          position: Cesium.Matrix4.multiplyByPoint(cloud.tileset.modelMatrix, move.destination, new Cesium.Cartesian3()),
+          pixelSize: cloud.pointSize,
+          color: Cesium.Color.fromCssColorString(move.color ?? cloud.color),
+        });
+      }
     }
+    return () => {
+      if (!viewer.isDestroyed()) viewer.scene.primitives.remove(markers);
+    };
+  }, [clouds]);
 
-    return closestCartesian;
-  };
-
-  // Шейдерное обновление конкретного облака
-  const updateCloudShaderStyle = (tileset, baseColor, deletions, colorings) => {
-    if (!tileset) return;
-
-    const defines = {};
-    const deleteChecks = [];
-    const colorConditions = [];
-
-    deletions.forEach((spot, i) => {
-      const varName = `del_${i}`;
-      defines[varName] = `distance(\${POSITION_ABSOLUTE}, vec3(${spot.x}, ${spot.y}, ${spot.z}))`;
-      deleteChecks.push(`\${${varName}} < ${spot.r}`);
-    });
-
-    colorings.forEach((spot, i) => {
-      const varName = `col_${i}`;
-      defines[varName] = `distance(\${POSITION_ABSOLUTE}, vec3(${spot.x}, ${spot.y}, ${spot.z}))`;
-      colorConditions.push([`\${${varName}} < ${spot.r}`, `color('${spot.color}')`]);
-    });
-
-    colorConditions.push(["true", `color('${baseColor}')`]);
-    const showRule = deleteChecks.length > 0 ? `!(${deleteChecks.join(" || ")})` : "true";
-
-    tileset.style = new Cesium.Cesium3DTileStyle({
-      defines: defines,
-      pointSize: 3.5,
-      show: showRule,
-      color: { conditions: colorConditions }
-    });
-  };
+  useEffect(() => {
+    const viewer = viewerRef.current;
+    const cloud = clouds.find(item => item.id === selectedGroup?.cloudId);
+    if (!viewer || !cloud?.visible) return;
+    const highlights = viewer.scene.primitives.add(new Cesium.PointPrimitiveCollection({ blendOption: Cesium.BlendOption.OPAQUE }));
+    for (const { position } of selectedGroup.points) {
+      highlights.add({
+        id: { cloudId: cloud.id, marker: { destination: position } },
+        position: Cesium.Matrix4.multiplyByPoint(cloud.tileset.modelMatrix, position, new Cesium.Cartesian3()),
+        pixelSize: Math.max(cloud.pointSize + 2, 4),
+        color: Cesium.Color.YELLOW,
+        disableDepthTestDistance: Number.POSITIVE_INFINITY,
+      });
+    }
+    return () => {
+      if (!viewer.isDestroyed()) viewer.scene.primitives.remove(highlights);
+    };
+  }, [clouds, selectedGroup]);
 
   // Клик по точкам: теперь применяем к ВЫБРАННОМУ (активному) облаку
   useEffect(() => {
@@ -143,47 +194,85 @@ export default function App() {
       handlerRef.current = null;
     }
 
+    let request;
     if (editMode && clouds.length > 0) {
       const handler = new Cesium.ScreenSpaceEventHandler(viewer.scene.canvas);
 
-      handler.setInputAction((movement) => {
-        const cartesian = getFrontPointPosition(viewer, movement.position);
+      handler.setInputAction(async (movement) => {
+        const activeCloud = clouds.find(c => c.id === activeCloudId) || clouds[0];
+        if (!activeCloud?.visible) return;
+        if (selectionMode === 'single' && editAction === 'move' && selectedPoint) return;
+        const hit = getFrontPointPosition(viewer, movement.position, activeCloud);
+        const cartesian = hit?.position;
+        if (selectionMode === 'brush') {
+          request?.abort();
+          setSelectedGroup(null);
+          if (!hit) {
+            setStatusMsg('Нажмите на точку видимого активного слоя.');
+            return;
+          }
+          const controller = new AbortController();
+          request = controller;
+          const inverse = Cesium.Matrix4.inverseTransformation(activeCloud.tileset.modelMatrix, new Cesium.Matrix4());
+          const center = Cesium.Matrix4.multiplyByPoint(inverse, cartesian, new Cesium.Cartesian3());
+          const region = { ...center, r: brushRadius };
+          setStatusMsg('Выделяю точки в заданном радиусе…');
+          try {
+            const points = await collectGroupPoints(activeCloud.tilesetUrl, region, activeCloud, controller.signal);
+            if (controller.signal.aborted) return;
+            if (points.length) setSelectedGroup({ cloudId: activeCloud.id, region, points });
+            setStatusMsg(points.length ? '' : 'В этом радиусе нет видимых точек.');
+          } catch (error) {
+            if (!controller.signal.aborted) {
+              controller.abort();
+              setStatusMsg(error.message);
+            }
+          }
+          return;
+        }
+
+        if (editAction === 'move' && hit) {
+          if (hit.marker) {
+            setSelectedPoint({ cloudId: activeCloud.id, world: cartesian, marker: hit.marker });
+            return;
+          }
+          request?.abort();
+          const controller = new AbortController();
+          request = controller;
+          try {
+            const content = hit.content;
+            if (!content?.url || !content.tile?.computedTransform) throw new Error("Не удалось определить тайл выбранной точки.");
+            const transform = Cesium.Matrix4.clone(content.tile.computedTransform);
+            const inverse = Cesium.Matrix4.inverse(transform, new Cesium.Matrix4());
+            const tilePosition = Cesium.Matrix4.multiplyByPoint(inverse, cartesian, new Cesium.Cartesian3());
+            const response = await fetch(content.url, { signal: controller.signal });
+            if (!response.ok) throw new Error("Не удалось прочитать координаты точки из тайла.");
+            const center = new Cesium.Cartesian3();
+            const local = nearestPntsPoint(await response.arrayBuffer(), tilePosition, center);
+            if (controller.signal.aborted) return;
+            const world = Cesium.Matrix4.multiplyByPoint(
+              transform, Cesium.Cartesian3.add(local, center, new Cesium.Cartesian3()), new Cesium.Cartesian3(),
+            );
+            setSelectedPoint({ cloudId: activeCloud.id, local, world });
+            setStatusMsg("Точка выбрана. Задайте смещение и примените перенос.");
+          } catch (error) {
+            if (!controller.signal.aborted) setStatusMsg(error.message);
+          }
+          return;
+        }
 
         if (Cesium.defined(cartesian)) {
-          // Ищем активное облако по activeCloudId
-          const activeCloud = clouds.find(c => c.id === activeCloudId) || clouds[0];
-          if (!activeCloud) return;
+          const inverse = Cesium.Matrix4.inverseTransformation(activeCloud.tileset.modelMatrix, new Cesium.Matrix4());
+          const position = Cesium.Matrix4.multiplyByPoint(inverse, cartesian, new Cesium.Cartesian3());
+          const spot = { ...position, r: 0.35, color: brushColor };
 
-          const effectiveRadius = selectionMode === "single" ? 0.35 : brushRadius;
-
-          setClouds(prev => prev.map(c => {
-            if (c.id !== activeCloud.id) return c;
-
-            let nextDeletions = c.deletedSpots;
-            let nextColorings = c.coloredSpots;
-            let newAction = null;
-
-            if (editAction === "delete") {
-              const spot = { x: cartesian.x, y: cartesian.y, z: cartesian.z, r: effectiveRadius };
-              nextDeletions = [...c.deletedSpots, spot];
-              newAction = { type: 'delete', spot };
-              setStatusMsg(`[${c.name}] Удалена область`);
-            } else if (editAction === "color") {
-              const spot = { x: cartesian.x, y: cartesian.y, z: cartesian.z, r: effectiveRadius, color: brushColor };
-              nextColorings = [...c.coloredSpots, spot];
-              newAction = { type: 'color', spot };
-              setStatusMsg(`[${c.name}] Точки перекрашены`);
-            }
-
-            updateCloudShaderStyle(c.tileset, c.color, nextDeletions, nextColorings);
-
-            return {
-              ...c,
-              deletedSpots: nextDeletions,
-              coloredSpots: nextColorings,
-              history: [...c.history, newAction]
-            };
+          setClouds(prev => prev.map(cloud => {
+            if (cloud.id !== activeCloud.id) return cloud;
+            const next = editCloud(cloud, editAction, spot);
+            updateCloudShaderStyle(next);
+            return next;
           }));
+          setStatusMsg(editAction === "delete" ? "Точки скрыты." : "Точки перекрашены.");
         } else {
           setStatusMsg("Клик мимо облака точек");
         }
@@ -193,66 +282,65 @@ export default function App() {
     }
 
     return () => {
+      request?.abort();
       if (handlerRef.current && !handlerRef.current.isDestroyed()) {
         handlerRef.current.destroy();
         handlerRef.current = null;
       }
     };
-  }, [editMode, selectionMode, editAction, brushRadius, brushColor, clouds, activeCloudId]);
+  }, [editMode, selectionMode, editAction, brushRadius, brushColor, clouds, activeCloudId, selectedPoint]);
 
-  // Undo для активного облака
-  const handleUndo = () => {
-    const activeCloud = clouds.find(c => c.id === activeCloudId) || clouds[0];
-    if (!activeCloud || activeCloud.history.length === 0) return;
-
-    setClouds(prev => prev.map(c => {
-      if (c.id !== activeCloud.id) return c;
-
-      const lastAction = c.history[c.history.length - 1];
-      const nextHistory = c.history.slice(0, -1);
-      let nextDeletions = c.deletedSpots;
-      let nextColorings = c.coloredSpots;
-
-      if (lastAction.type === 'delete') {
-        nextDeletions = c.deletedSpots.slice(0, -1);
-      } else if (lastAction.type === 'color') {
-        nextColorings = c.coloredSpots.slice(0, -1);
-      }
-
-      updateCloudShaderStyle(c.tileset, c.color, nextDeletions, nextColorings);
-
-      return {
-        ...c,
-        deletedSpots: nextDeletions,
-        coloredSpots: nextColorings,
-        history: nextHistory
-      };
+  const applyCloudEdit = (operation) => {
+    if (!activeCloud?.history.length) return;
+    setSelectedPoint(null);
+    setSelectedGroup(null);
+    setClouds(prev => prev.map(cloud => {
+      if (cloud.id !== activeCloud.id) return cloud;
+      const next = operation(cloud);
+      updateCloudShaderStyle(next);
+      return next;
     }));
-
-    setStatusMsg(`[${activeCloud.name}] Действие отменено`);
   };
 
-  // Сброс всех правок активного облака
-  const handleResetAll = () => {
-    const activeCloud = clouds.find(c => c.id === activeCloudId) || clouds[0];
-    if (!activeCloud) return;
-
-    setClouds(prev => prev.map(c => {
-      if (c.id !== activeCloud.id) return c;
-      updateCloudShaderStyle(c.tileset, c.color, [], []);
-      return {
-        ...c,
-        deletedSpots: [],
-        coloredSpots: [],
-        history: []
-      };
-    }));
-
-    setStatusMsg(`[${activeCloud.name}] Все правки сброшены`);
+  const applyPointMove = ([x, y, z]) => {
+    if (!activeCloud?.visible || selectedPoint?.cloudId !== activeCloud.id) return;
+    const { world, local, marker } = selectedPoint;
+    const inverse = Cesium.Matrix4.inverseTransformation(activeCloud.tileset.modelMatrix, new Cesium.Matrix4());
+    const origin = Cesium.Matrix4.multiplyByPoint(inverse, world, new Cesium.Cartesian3());
+    const destination = Cesium.Cartesian3.add(origin, new Cesium.Cartesian3(x, y, z), new Cesium.Cartesian3());
+    const changed = marker ? editCloud(activeCloud, 'group', {
+      movedPoints: (activeCloud.movedPoints ?? []).map(point => point === marker ? { ...point, destination } : point),
+      groupPoints: (activeCloud.groupPoints ?? []).map(point => point === marker ? { ...point, destination } : point),
+    }) : editCloud(activeCloud, 'move', {
+      local, origin, destination,
+      color: [...activeCloud.coloredSpots].reverse().find(spot => insideRadius(origin, spot))?.color,
+    });
+    updateCloudShaderStyle(changed);
+    setClouds(prev => prev.map(cloud => cloud.id === changed.id ? changed : cloud));
+    setSelectedPoint(null);
+    setStatusMsg("Точка перенесена. Перенос можно отменить.");
   };
 
-  const renameCloud = (id, newName) => {
-    setClouds(prev => prev.map(c => c.id === id ? { ...c, name: newName } : c));
+  const saveGroupEdit = (type, edit, message) => {
+    if (!activeCloud?.visible || selectedGroup?.cloudId !== activeCloud.id) return;
+    const changed = editCloud(activeCloud, type, edit);
+    updateCloudShaderStyle(changed);
+    setClouds(prev => prev.map(cloud => cloud.id === changed.id ? changed : cloud));
+    setSelectedGroup(null);
+    setStatusMsg(message);
+  };
+
+  const applyGroupTransform = (delta, scale) => {
+    if (!activeCloud?.visible || selectedGroup?.cloudId !== activeCloud.id) return;
+    try {
+      const edit = transformGroup(activeCloud, selectedGroup, delta, scale);
+      saveGroupEdit('group', edit, scale === 1 ? 'Группа перенесена.' : 'Масштаб группы изменён.');
+    } catch (error) {
+      setStatusMsg(error.message);
+    }
+  };
+  const renameCloud = (id, name) => {
+    setClouds(prev => updateCloud(prev, id, { name }));
   };
 
   const setCloudHeightOffset = (tileset, offsetMeters) => {
@@ -264,134 +352,110 @@ export default function App() {
     tileset.modelMatrix = Cesium.Matrix4.fromTranslation(translation);
   };
 
-  const handleUpload = async () => {
-    if (!file) return;
-    setIsLoading(true);
-    setStatusMsg("Отправка файла...");
+  const selectCloudFile = (selectedFile) => {
+    if (uploadRequest.current) return;
+    const error = validateCloudFile(selectedFile);
+    setFileError(error);
+    setFile(error ? null : selectedFile || null);
+    setStatusMsg("");
+  };
 
-    const formData = new FormData();
-    formData.append("file", file);
+  const handleUpload = async () => {
+    if (!file || uploadRequest.current) return;
+    const controller = new AbortController();
+    uploadRequest.current = controller;
+    setIsLoading(true);
+    setStatusMsg("");
+    setProgress({ message: "Отправка файла…", percent: null });
+    let stage = "upload";
 
     try {
-      const res = await fetch("/api/clouds/upload", {
-        method: "POST",
-        headers: {
-          "ngrok-skip-browser-warning": "true",
-        },
-        body: formData,
-      });
-
-      const data = await res.json();
-      if (!res.ok) throw new Error(data.detail || "Ошибка загрузки");
-
-      setStatusMsg("Конвертация в 3D Tiles...");
-      pollStatus(data.task_id, file.name);
-    } catch (err) {
-      setStatusMsg("Ошибка: " + err.message);
-      setIsLoading(false);
-    }
-  };
-
-  const pollStatus = (taskId, fileName) => {
-    const interval = setInterval(async () => {
-      try {
-        const res = await fetch("/api/clouds/status/" + taskId, {
-          headers: {
-            "ngrok-skip-browser-warning": "true",
-          },
-        });
-        const data = await res.json();
-
-        if (data.status === "processing") {
-          setStatusMsg(data.message);
-        } else if (data.status === "success") {
-          clearInterval(interval);
-          setStatusMsg("Отрисовка в сцене...");
-          await addCloudToScene(taskId, fileName, data.tileset_url, data.point_count || 0);
-        } else if (data.status === "failed") {
-          clearInterval(interval);
-          setStatusMsg("Сбой: " + data.message);
-          setIsLoading(false);
-        }
-      } catch (err) {
-        clearInterval(interval);
-        setStatusMsg("Сбой связи с сервером");
+      const uploadSignal = AbortSignal.any([controller.signal, AbortSignal.timeout(120_000)]);
+      const taskId = await uploadCloud(file, uploadSignal);
+      stage = "conversion";
+      setProgress({ message: "В очереди", percent: 0 });
+      const data = await waitForCloud(taskId, (message, percent) => {
+        setProgress({ message, percent });
+      }, controller.signal);
+      stage = "render";
+      setProgress({ message: "Отрисовка в сцене…", percent: 100 });
+      await addCloudToScene(taskId, file.name, data.tileset_url, data.point_count || 0);
+      if (controller.signal.aborted) return;
+      setFile(null);
+      setStatusMsg(`Облако «${file.name}» добавлено на сцену.`);
+    } catch (error) {
+      if (controller.signal.aborted) return;
+      setUploadError(describeCloudError(stage, error));
+    } finally {
+      uploadRequest.current = null;
+      if (!controller.signal.aborted) {
+        setProgress(null);
         setIsLoading(false);
       }
-    }, 2000);
+    }
   };
-
-  
 
   const addCloudToScene = async (id, name, tilesetUrl, pointCount) => {
     const viewer = viewerRef.current;
-    if (!viewer) return;
-
-    try {
-      const tileset = await Cesium.Cesium3DTileset.fromUrl(tilesetUrl, {
-        maximumScreenSpaceError: 16,
-      });
-
-      const color = DEFAULT_COLORS[clouds.length % DEFAULT_COLORS.length];
-      tileset.style = new Cesium.Cesium3DTileStyle({
-        pointSize: 3.5,
-        color: `color("${color}")`
-      });
-
-      viewer.scene.primitives.add(tileset);
-
-      const newCloud = {
-        id,
-        name,
-        tileset,
-        visible: true,
-        color,
-        pointCount,
-        heightOffset: 0,
-        url: tilesetUrl,
-        deletedSpots: [],
-        coloredSpots: [],
-        history: []
-      };
-
-      setClouds(prev => [...prev, newCloud]);
-      setActiveCloudId(id); // Делаем новое облако сразу активным для правки
-      setIsLoading(false);
-      setStatusMsg(`Облако «${name}» добавлено и выбрано!`);
-      zoomToCloud(tileset);
-      setFile(null);
-    } catch (error) {
-      setStatusMsg("Ошибка рендера: " + error);
-      setIsLoading(false);
+    const tileset = await Cesium.Cesium3DTileset.fromUrl(tilesetUrl, {
+      // Large clouds show coarser tiles in overview and refine as the camera gets closer.
+      maximumScreenSpaceError: pointCount >= 10_000_000 ? 96 : 16,
+    });
+    if (!viewer || viewer.isDestroyed()) {
+      tileset.destroy();
+      throw new Error("3D-сцена недоступна.");
     }
+
+    const color = DEFAULT_COLORS[clouds.length % DEFAULT_COLORS.length];
+    const cloud = {
+      id,
+      name,
+      tileset,
+      tilesetUrl: new URL(tilesetUrl, window.location.href).href,
+      visible: true,
+      color,
+      pointSize: DEFAULT_POINT_SIZE,
+      pointCount,
+      heightOffset: 0,
+      deletedSpots: [],
+      coloredSpots: [],
+      movedPoints: [],
+      groupPoints: [],
+      groupRegions: [],
+      history: [],
+    };
+    updateCloudShaderStyle(cloud);
+    viewer.scene.primitives.add(tileset);
+    setSelectedGroup(null);
+    setClouds(prev => [...prev, cloud]);
+    setActiveCloudId(id);
+    focusCloud(tileset);
   };
 
-  const toggleVisibility = (id) => {
-    setClouds(prev => prev.map(c => {
-      if (c.id === id) {
-        const nextVisible = !c.visible;
-        c.tileset.show = nextVisible;
-        return { ...c, visible: nextVisible };
-      }
-      return c;
-    }));
+  const setCloudVisibility = (cloud, visible) => {
+    if (!visible && selectedPoint?.cloudId === cloud.id) setSelectedPoint(null);
+    if (!visible && selectedGroup?.cloudId === cloud.id) setSelectedGroup(null);
+    cloud.tileset.show = visible;
+    setClouds(prev => updateCloud(prev, cloud.id, { visible }));
   };
 
-  const changeColor = (id, newColor) => {
-    setClouds(prev => prev.map(c => {
-      if (c.id === id) {
-        updateCloudShaderStyle(c.tileset, newColor, c.deletedSpots, c.coloredSpots);
-        return { ...c, color: newColor };
-      }
-      return c;
+  const changeDisplayStyle = (id, settings) => {
+    setClouds(prev => prev.map(cloud => {
+      if (cloud.id !== id) return cloud;
+      const next = { ...cloud, ...settings };
+      updateCloudShaderStyle(next);
+      return next;
     }));
   };
 
   const changeHeight = (id, newHeight) => {
     const val = parseFloat(newHeight) || 0;
+    if (selectedPoint?.cloudId === id) setSelectedPoint(null);
+    if (selectedGroup?.cloudId === id) setSelectedGroup(null);
     setClouds(prev => prev.map(c => {
       if (c.id === id) {
         setCloudHeightOffset(c.tileset, val);
+        if (c.history.length) updateCloudShaderStyle(c);
         return { ...c, heightOffset: val };
       }
       return c;
@@ -399,33 +463,37 @@ export default function App() {
   };
 
   const removeCloud = (id) => {
+    if (selectedPoint?.cloudId === id) setSelectedPoint(null);
+    if (selectedGroup?.cloudId === id) setSelectedGroup(null);
     const cloudToRemove = clouds.find(c => c.id === id);
     if (cloudToRemove && viewerRef.current) {
       viewerRef.current.scene.primitives.remove(cloudToRemove.tileset);
     }
     const remaining = clouds.filter(c => c.id !== id);
     setClouds(remaining);
-    if (activeCloudId === id && remaining.length > 0) {
-      setActiveCloudId(remaining[0].id);
+    if (activeCloudId === id) {
+      setActiveCloudId(remaining[0]?.id ?? null);
     }
   };
 
-  const zoomToCloud = (tileset) => {
+  const focusCloud = (tileset) => {
     if (viewerRef.current && tileset) {
-      viewerRef.current.zoomTo(tileset, new Cesium.HeadingPitchRange(0, -0.6, 0));
+      void focusTileset(viewerRef.current, tileset, Cesium.HeadingPitchRange)
+        .catch(() => setStatusMsg("Не удалось переместить камеру к облаку."));
     }
   };
 
-  const totalVisiblePoints = clouds.reduce((sum, c) => sum + (c.visible ? c.pointCount : 0), 0);
+  const totalVisiblePoints = visiblePointCount(clouds);
   const activeCloud = clouds.find(c => c.id === activeCloudId) || clouds[0];
 
   return (
     <div style={{ position: 'relative', width: '100vw', height: '100vh', background: '#000' }}>
       <div ref={cesiumContainer} style={{ width: '100%', height: '100%' }} />
 
-      <div style={{
-        position: 'absolute', top: 20, left: 20, width: '380px',
-        background: 'rgba(255, 255, 255, 0.96)', padding: '16px', borderRadius: '10px',
+      <aside aria-label="Управление облаками точек" style={{
+        position: 'absolute', top: 20, left: 20, width: 'min(412px, calc(100% - 40px))',
+        boxSizing: 'border-box', maxHeight: 'calc(100% - 40px)', overflowY: 'auto',
+        background: 'rgba(255, 255, 255, 0.85)', padding: '16px', borderRadius: '10px',
         zIndex: 999, boxShadow: '0 8px 24px rgba(0,0,0,0.3)', fontFamily: 'system-ui, sans-serif'
       }}>
         <h3 style={{ margin: '0 0 8px 0', fontSize: '16px', color: '#111' }}>
@@ -438,23 +506,71 @@ export default function App() {
 
         {/* Загрузка */}
         <div style={{ display: 'flex', flexDirection: 'column', gap: '8px', paddingBottom: '12px', borderBottom: '1px solid #ddd' }}>
-          <input 
-            type="file" 
-            accept=".las,.laz" 
-            onChange={(e) => setFile(e.target.files[0])} 
-            style={{ fontSize: '13px' }}
-          />
+          <strong style={{ fontSize: '13px' }}>Загрузка LAS/LAZ</strong>
+          <div
+            onDragOver={event => event.preventDefault()}
+            onDrop={event => {
+              event.preventDefault();
+              selectCloudFile(event.dataTransfer.files[0]);
+            }}
+            style={{
+              display: 'flex', alignItems: 'center', gap: '10px', padding: '8px', borderRadius: '6px',
+              background: fileError ? '#fff1f2' : '#f1f5f9', border: `1px solid ${fileError ? '#b91c1c' : '#dbe3eb'}`,
+            }}
+          >
+            <input ref={fileInput} type="file" accept=".las,.laz" hidden disabled={isLoading}
+              onChange={event => {
+                if (event.target.files.length) selectCloudFile(event.target.files[0]);
+                event.target.value = "";
+              }}
+            />
+            <button type="button" onClick={() => fileInput.current.click()} disabled={isLoading} style={{ flexShrink: 0 }}>
+              Выбрать файл
+            </button>
+            <span title={file?.name} style={{ minWidth: 0, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', fontSize: '12px' }}>
+              {file?.name ?? "Файл не выбран"}
+            </span>
+          </div>
+          <span style={{ fontSize: '12px' }}>Или перетащите файл в область выбора</span>
           <button 
             onClick={handleUpload} 
             disabled={!file || isLoading}
             style={{ 
               padding: '8px', 
               cursor: file && !isLoading ? 'pointer' : 'not-allowed', 
-              background: '#007bff', color: '#fff', border: 'none', borderRadius: '5px', fontWeight: 'bold' 
+              background: !file || isLoading ? '#d9e2ec' : '#1557d5',
+              color: !file || isLoading ? '#334155' : '#fff', border: 'none', borderRadius: '5px', fontWeight: 'bold'
             }}
           >
-            {isLoading ? "Обработка..." : "Загрузить новое облако"}
+            Загрузить на сцену
           </button>
+          <div aria-live="polite" style={{ minHeight: '38px', fontSize: '12px', overflowWrap: 'anywhere' }}>
+            {fileError && <span style={{ color: '#b91c1c' }}>{fileError}</span>}
+            {progress && (
+              <>
+                <span>{progress.message}{progress.percent === null ? "" : ` ${progress.message === "Идёт нарезка тайлов…" ? "≈" : ""}${progress.percent}%`}</span>
+                <progress aria-label="Ход обработки файла" max={100} value={progress.percent ?? undefined} style={{ display: 'block', width: '100%' }} />
+              </>
+            )}
+          </div>
+          <button type="button" onClick={() => focusCloud(activeCloud.tileset)} disabled={!activeCloud?.visible}>
+            Прилететь к облаку
+          </button>
+          {activeCloud && (
+            <details>
+              <summary style={{ cursor: 'pointer', fontSize: '13px' }}>Настройки отображения</summary>
+              <div style={{ display: 'flex', flexWrap: 'wrap', gap: '12px', paddingTop: '8px', fontSize: '12px' }}>
+                <label>Размер точек{" "}
+                  <select value={activeCloud.pointSize} onChange={event => changeDisplayStyle(activeCloud.id, { pointSize: Number(event.target.value) })}>
+                    {POINT_SIZES.map(size => <option key={size} value={size}>{size} пикс.</option>)}
+                  </select>
+                </label>
+                <label>Цвет точек{" "}
+                  <input type="color" value={activeCloud.color} onChange={event => changeDisplayStyle(activeCloud.id, { color: event.target.value })} />
+                </label>
+              </div>
+            </details>
+          )}
         </div>
 
         {/* Инструмент правки точек */}
@@ -469,7 +585,8 @@ export default function App() {
               )}
             </div>
             <button
-              onClick={() => setEditMode(!editMode)}
+              onClick={() => { setSelectedPoint(null); setSelectedGroup(null); setEditMode(!editMode); }}
+              disabled={!activeCloud && !editMode}
               style={{
                 padding: '4px 10px', borderRadius: '4px', border: 'none', cursor: 'pointer',
                 fontWeight: 'bold', fontSize: '12px', background: editMode ? '#dc3545' : '#28a745', color: '#fff'
@@ -484,7 +601,8 @@ export default function App() {
               
               <div style={{ display: 'flex', gap: '6px' }}>
                 <button
-                  onClick={() => setSelectionMode('single')}
+                  aria-pressed={selectionMode === 'single'}
+                  onClick={() => { setSelectedGroup(null); setSelectionMode('single'); }}
                   style={{
                     flex: 1, padding: '5px', fontSize: '11px', borderRadius: '4px', border: 'none', cursor: 'pointer',
                     fontWeight: selectionMode === 'single' ? 'bold' : 'normal',
@@ -492,10 +610,11 @@ export default function App() {
                     color: selectionMode === 'single' ? '#fff' : '#333'
                   }}
                 >
-                  🎯 По 1 точке
+                  Одна точка
                 </button>
                 <button
-                  onClick={() => setSelectionMode('brush')}
+                  aria-pressed={selectionMode === 'brush'}
+                  onClick={() => { setSelectedPoint(null); setSelectionMode('brush'); }}
                   style={{
                     flex: 1, padding: '5px', fontSize: '11px', borderRadius: '4px', border: 'none', cursor: 'pointer',
                     fontWeight: selectionMode === 'brush' ? 'bold' : 'normal',
@@ -503,34 +622,51 @@ export default function App() {
                     color: selectionMode === 'brush' ? '#fff' : '#333'
                   }}
                 >
-                  🖌️ Область (Кисть)
+                  По радиусу
                 </button>
               </div>
 
-              <div style={{ display: 'flex', gap: '16px', fontSize: '12px' }}>
+              {selectionMode === 'single' && <div style={{ display: 'flex', gap: '16px', fontSize: '12px' }}>
                 <label style={{ display: 'flex', alignItems: 'center', gap: '4px', cursor: 'pointer' }}>
-                  <input type="radio" name="editAction" value="delete" checked={editAction === 'delete'} onChange={(e) => setEditAction(e.target.value)} />
-                  🗑️ Удалять
+                  <input type="radio" name="editAction" value="delete" checked={editAction === 'delete'} onChange={() => { setSelectedPoint(null); setEditAction('delete'); }} />
+                  Скрыть
                 </label>
                 <label style={{ display: 'flex', alignItems: 'center', gap: '4px', cursor: 'pointer' }}>
-                  <input type="radio" name="editAction" value="color" checked={editAction === 'color'} onChange={(e) => setEditAction(e.target.value)} />
-                  🎨 Красить
+                  <input type="radio" name="editAction" value="color" checked={editAction === 'color'} onChange={() => { setSelectedPoint(null); setEditAction('color'); }} />
+                  Перекрасить
                 </label>
-              </div>
+                <label>
+                  <input type="radio" name="editAction" value="move" checked={editAction === 'move'} onChange={() => setEditAction('move')} />
+                  Перенести
+                </label>
+              </div>}
+
+              {selectionMode === 'single' && editAction === 'move' && (selectedPoint && activeCloud?.visible && activeCloud.id === selectedPoint.cloudId ? (
+                <PointMoveControls viewer={viewerRef.current} selected={selectedPoint}
+                  onApply={applyPointMove} onClear={() => setSelectedPoint(null)} />
+              ) : <div style={{ fontSize: 12 }}>Нажмите на точку видимого активного слоя.</div>)}
 
               {selectionMode === 'brush' && (
-                <div style={{ display: 'flex', alignItems: 'center', gap: '8px', fontSize: '11px', color: '#444' }}>
-                  <span>Радиус:</span>
-                  <input 
-                    type="range" min="1.0" max="15.0" step="1.0" 
-                    value={brushRadius} onChange={(e) => setBrushRadius(parseFloat(e.target.value))} 
-                    style={{ flex: 1, cursor: 'pointer' }}
-                  />
-                  <span style={{ minWidth: '30px' }}>{brushRadius}м</span>
-                </div>
+                <>
+                  <label style={{ display: 'flex', alignItems: 'center', gap: 8, fontSize: 12 }}>
+                    Радиус, м
+                    <input type="range" min="1" max="15" step="1"
+                      value={brushRadius}
+                      onChange={event => { setSelectedGroup(null); setBrushRadius(Number(event.target.value)); }}
+                      style={{ flex: 1 }} />
+                    <span aria-hidden="true">{brushRadius}</span>
+                  </label>
+                  {selectedGroup && activeCloud?.visible && activeCloud.id === selectedGroup.cloudId ? (
+                    <PointGroupControls count={selectedGroup.points.length}
+                      onTransform={applyGroupTransform}
+                      onEdit={(type, color) => saveGroupEdit(type, { ...selectedGroup.region, color },
+                        type === 'delete' ? 'Группа скрыта.' : 'Группа перекрашена.')}
+                      onClear={() => setSelectedGroup(null)} />
+                  ) : <div style={{ fontSize: 12 }}>Нажмите на облако, чтобы подсветить точки в радиусе.</div>}
+                </>
               )}
 
-              {editAction === 'color' && (
+              {selectionMode === 'single' && editAction === 'color' && (
                 <div style={{ display: 'flex', alignItems: 'center', gap: '8px', fontSize: '12px' }}>
                   <span>Цвет:</span>
                   <input type="color" value={brushColor} onChange={(e) => setBrushColor(e.target.value)} style={{ border: 'none', background: 'transparent', cursor: 'pointer' }} />
@@ -540,7 +676,7 @@ export default function App() {
               {/* Кнопки Undo / Сброс конкретно для активного облака */}
               <div style={{ display: 'flex', gap: '6px', marginTop: '4px' }}>
                 <button
-                  onClick={handleUndo}
+                  onClick={() => applyCloudEdit(undoCloudEdit)}
                   disabled={!activeCloud || activeCloud.history.length === 0}
                   style={{
                     flex: 1, padding: '4px 8px', fontSize: '11px', borderRadius: '4px', border: '1px solid #ccc',
@@ -551,7 +687,7 @@ export default function App() {
                   ↩️ Отменить ({activeCloud ? activeCloud.history.length : 0})
                 </button>
                 <button
-                  onClick={handleResetAll}
+                  onClick={() => applyCloudEdit(resetCloudEdits)}
                   disabled={!activeCloud || activeCloud.history.length === 0}
                   style={{
                     flex: 1, padding: '4px 8px', fontSize: '11px', borderRadius: '4px', border: '1px solid #ccc',
@@ -569,12 +705,12 @@ export default function App() {
         {/* Список слоёв: ТЕПЕРЬ С ВЫБОРОМ АКТИВНОГО ОБЛАКА ДЛЯ ПРАВКИ */}
         <div style={{ marginTop: '12px' }}>
           <h4 style={{ margin: '0 0 8px 0', fontSize: '13px', color: '#333' }}>
-            Слои ({clouds.length}) — выберите для правки:
+            Слои ({clouds.length})
           </h4>
 
           {clouds.length === 0 ? (
             <div style={{ fontSize: '12px', color: '#888', fontStyle: 'italic' }}>
-              Нет загруженных облаков
+              Нет загруженных наборов
             </div>
           ) : (
             <div style={{ display: 'flex', flexDirection: 'column', gap: '8px', maxHeight: '200px', overflowY: 'auto' }}>
@@ -583,7 +719,13 @@ export default function App() {
                 return (
                   <div 
                     key={cloud.id} 
-                    onClick={() => setActiveCloudId(cloud.id)}
+                    onClick={() => {
+                      if (cloud.id !== activeCloudId) {
+                        setSelectedPoint(null);
+                        setSelectedGroup(null);
+                      }
+                      setActiveCloudId(cloud.id);
+                    }}
                     style={{ 
                       display: 'flex', flexDirection: 'column', gap: '4px',
                       padding: '8px', borderRadius: '6px', cursor: 'pointer',
@@ -595,8 +737,9 @@ export default function App() {
                       <input 
                         type="checkbox" 
                         checked={cloud.visible} 
-                        onChange={(e) => { e.stopPropagation(); toggleVisibility(cloud.id); }} 
-                        title="Показать / скрыть"
+                        onClick={(e) => e.stopPropagation()}
+                        onChange={event => setCloudVisibility(cloud, event.target.checked)}
+                        aria-label={`Видимость слоя ${cloud.name}`}
                         style={{ cursor: 'pointer' }}
                       />
 
@@ -608,7 +751,7 @@ export default function App() {
                             onClick={(e) => e.stopPropagation()}
                             onChange={(e) => renameCloud(cloud.id, e.target.value)} 
                             title="Кликните для переименования"
-                            style={{ flex: 1, fontSize: '12px', fontWeight: 'bold', border: 'none', background: 'transparent' }}
+                            style={{ flex: 1, minWidth: 0, fontSize: '12px', fontWeight: 'bold', border: 'none', background: 'transparent' }}
                           />
                           {isActive && (
                             <span style={{ fontSize: '10px', background: '#007bff', color: '#fff', padding: '1px 4px', borderRadius: '3px' }}>
@@ -625,12 +768,12 @@ export default function App() {
                         type="color" 
                         value={cloud.color} 
                         onClick={(e) => e.stopPropagation()}
-                        onChange={(e) => changeColor(cloud.id, e.target.value)} 
+                        onChange={(e) => changeDisplayStyle(cloud.id, { color: e.target.value })}
                         title="Базовый цвет облака"
                         style={{ width: '20px', height: '20px', border: 'none', cursor: 'pointer', background: 'transparent', marginRight: '4px' }}
                       />
 
-                      <button onClick={(e) => { e.stopPropagation(); zoomToCloud(cloud.tileset); }} title="Прилететь к облаку" style={{ border: 'none', background: 'transparent', cursor: 'pointer', fontSize: '13px' }}>
+                      <button onClick={(e) => { e.stopPropagation(); focusCloud(cloud.tileset); }} disabled={!cloud.visible} title="Прилететь к облаку" style={{ border: 'none', background: 'transparent', cursor: 'pointer', fontSize: '13px' }}>
                         🎯
                       </button>
 
@@ -660,11 +803,24 @@ export default function App() {
         </div>
 
         {statusMsg && (
-          <div style={{ marginTop: '10px', fontSize: '12px', color: '#007bff', fontWeight: '500' }}>
+          <div role="status" style={{ marginTop: '10px', fontSize: '12px', color: '#0757a8', fontWeight: '500', overflowWrap: 'anywhere' }}>
             {statusMsg}
           </div>
         )}
-      </div>
+      </aside>
+      {uploadError && (
+        <dialog ref={errorDialog} aria-labelledby="upload-error-title" onClose={() => setUploadError(null)}
+          style={{ width: 'min(440px, calc(100% - 48px))', boxSizing: 'border-box', padding: '20px', border: '0', borderRadius: '10px', fontFamily: 'system-ui, sans-serif', overflowWrap: 'anywhere' }}>
+          <h2 id="upload-error-title" style={{ marginTop: 0, fontSize: '18px' }}>{uploadError.title}</h2>
+          <p>{uploadError.message}</p>
+          <p>{uploadError.recommendation}</p>
+          <button onClick={() => {
+            errorDialog.current.close();
+            fileInput.current.click();
+          }}>Выбрать другой файл</button>
+          <button onClick={() => errorDialog.current.close()} style={{ marginLeft: '8px' }}>Закрыть</button>
+        </dialog>
+      )}
     </div>
   );
 }
