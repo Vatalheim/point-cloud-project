@@ -164,11 +164,11 @@ def test_status_progress_and_timeout(cloud_storage, monkeypatch):
         assert processing["status"] == "processing"
         assert processing["progress"] == 50
         assert "started_at" not in processing
-        assert kwargs["timeout"] == 120
+        assert main.CONVERSION_TIMEOUT_SECONDS == 120
         assert ["--srs_out", "4978"] == command[command.index("--srs_out"):][:2]
-        raise subprocess.TimeoutExpired(command, kwargs["timeout"])
+        raise subprocess.TimeoutExpired(command, main.CONVERSION_TIMEOUT_SECONDS)
 
-    monkeypatch.setattr(main.subprocess, "run", time_out)
+    monkeypatch.setattr(main, "run_converter", time_out)
     main.convert_las_to_3dtiles(task_id, source, output)
     result = client.get(path).json()
     assert result["status"] == "error"
@@ -180,7 +180,7 @@ def test_worker_without_manifest_does_not_report_success(cloud_storage, monkeypa
     """UC-02 / REQ-04: завершение процесса без тайлсета считается ошибкой."""
     task_id = "missing-manifest"
     main.tasks_status[task_id] = {"status": "queued", "tileset_url": None}
-    monkeypatch.setattr(main.subprocess, "run", lambda *args, **kwargs: None)
+    monkeypatch.setattr(main, "run_converter", lambda *args, **kwargs: None)
     main.convert_las_to_3dtiles(task_id, main.UPLOAD_DIR / "source.las", cloud_storage / task_id)
     result = client.get(f"/api/clouds/status/{task_id}").json()
     assert result["status"] == "error"

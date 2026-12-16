@@ -1,5 +1,6 @@
 import logging
 import os
+import signal
 import subprocess
 import time
 import uuid
@@ -25,6 +26,7 @@ TILESET_DIR = BASE_DATA_DIR / "tilesets"
 MAX_UPLOAD_BYTES = 200 * 1024 * 1024
 UPLOAD_CHUNK_BYTES = 1024 * 1024
 CONVERSION_TIMEOUT_SECONDS = 120
+LARGE_CLOUD_POINT_COUNT = 10_000_000
 UPLOAD_SIZE_ERROR = "Размер файла превышает лимит текущей конфигурации (200 МБ)"
 CRS_ERROR = "В файле отсутствует информация о системе координат (CRS/SRS)! Позиционирование невозможно."
 CONVERSION_TIMEOUT_ERROR = "Превышен таймаут обработки. Файл слишком плотный для текущей конфигурации."
@@ -36,27 +38,49 @@ tasks_status = {}
 
 app.mount("/tilesets", StaticFiles(directory=str(TILESET_DIR)), name="tilesets")
 
+def run_converter(command, **options):
+    if os.name != "posix":
+        subprocess.run(command, **options, timeout=CONVERSION_TIMEOUT_SECONDS, check=True)
+        return
+
+    # py3dtiles starts child processes. Stop the whole group on timeout.
+    with subprocess.Popen(command, start_new_session=True, **options) as process:
+        try:
+            _, stderr = process.communicate(timeout=CONVERSION_TIMEOUT_SECONDS)
+        except subprocess.TimeoutExpired:
+            try:
+                os.killpg(process.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            process.communicate()
+            raise
+        if process.returncode:
+            raise subprocess.CalledProcessError(process.returncode, command, stderr=stderr)
+
 def convert_las_to_3dtiles(task_id: str, input_path: Path, output_path: Path):
     """Фоновый воркер конвертации"""
     task = tasks_status[task_id]
     task.update(status="processing", message="Идёт нарезка тайлов…", started_at=time.monotonic())
     try:
+        jobs = 4 if task.get("point_count", 0) >= LARGE_CLOUD_POINT_COUNT else 2
+        # py3dtiles already runs workers in parallel. Limit numerical libraries
+        # to one thread per process to avoid competing for the same CPU cores.
+        worker_env = dict(os.environ, OPENBLAS_NUM_THREADS="1", OMP_NUM_THREADS="1", NUMBA_NUM_THREADS="1")
         cmd = [
             "py3dtiles", "convert",
             str(input_path),
             "--out", str(output_path),
             "--srs_out", "4978",
-            "--jobs", "2",
+            "--jobs", str(jobs),
             "--overwrite"
         ]
         
-        subprocess.run(
+        run_converter(
             cmd,
+            env=worker_env,
             stdout=subprocess.DEVNULL,
             stderr=subprocess.PIPE,
             text=True,
-            timeout=CONVERSION_TIMEOUT_SECONDS,
-            check=True
         )
         
         if not (output_path / "tileset.json").is_file():

@@ -2,11 +2,25 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { Cartesian3, Cesium3DTileStyle, Matrix4 } from 'cesium';
 import { editCloud, pointStyle, resetCloudEdits, undoCloudEdit } from './cloudScene.js';
-import { collectGroupPoints, parseGroupScale, transformGroup } from './pointGroup.js';
+import { collectGroupPoints, groupPreviewMatrix, parseGroupScale, transformGroup } from './pointGroup.js';
 
 const expected = (x, y = 0, z = 0) => new Cartesian3(x, y, z);
 const cloud = { color: '#0055ff', deletedSpots: [], coloredSpots: [], history: [] };
 const region = { x: 100, y: 0, z: 0, r: 2 };
+
+test('Предпросмотр совпадает с применённым переносом по трём осям и не меняет облако', () => {
+  const model = Matrix4.fromTranslation(expected(100, 50, 900));
+  const point = expected(101, -5, 2);
+  const delta = [2.4, -3.1, 0.6];
+  const preview = Matrix4.multiplyByPoint(groupPreviewMatrix(model, delta), point, new Cartesian3());
+  const selection = { region, points: [{ position: point, color: cloud.color }] };
+  const transform = transformGroup(cloud, selection, delta, 1);
+  const applied = Matrix4.multiplyByPoint(model, transform.groupPoints[0].destination, new Cartesian3());
+  assert.ok(Cartesian3.equalsEpsilon(preview, applied, 0, 1e-10));
+  assert.ok(Matrix4.equals(groupPreviewMatrix(model, null), model));
+  assert.deepEqual(selection.points[0].position, expected(101, -5, 2));
+  assert.equal(cloud.history.length, 0);
+});
 
 function pnts(positions, center = [0, 0, 0]) {
   const json = new TextEncoder().encode(JSON.stringify({

@@ -3,12 +3,32 @@ import { File } from "node:buffer";
 import test from "node:test";
 import { MAX_UPLOAD_BYTES, describeCloudError, uploadCloud, validateCloudFile, waitForCloud } from "./cloudUpload.js";
 import {
-  POINT_SIZES, editCloud, focusTileset, pointStyle, resetCloudEdits, undoCloudEdit, updateCloud, visiblePointCount,
+  POINT_SIZES, editCloud, focusTileset, pointStyle, renderOnDemandWhileWaiting, resetCloudEdits, undoCloudEdit, updateCloud, visiblePointCount,
 } from "./cloudScene.js";
 
 const response = (body, status = 200) => Response.json(body, { status });
 const controller = () => new AbortController();
 const noDelay = async () => {};
+
+test("Во время конвертации сцена рисуется по запросу; затем режим восстанавливается один раз", () => {
+  let requests = 0;
+  let destroyed = false;
+  const scene = { requestRenderMode: false, maximumRenderTimeChange: 0, requestRender: () => { requests++; } };
+  const viewer = { scene, isDestroyed: () => destroyed };
+  const restore = renderOnDemandWhileWaiting(viewer);
+  assert.equal(scene.requestRenderMode, true);
+  assert.equal(scene.maximumRenderTimeChange, Infinity);
+  restore();
+  restore();
+  assert.equal(scene.requestRenderMode, false);
+  assert.equal(scene.maximumRenderTimeChange, 0);
+  assert.equal(requests, 2);
+  const restoreAfterClose = renderOnDemandWhileWaiting(viewer);
+  destroyed = true;
+  restoreAfterClose();
+  renderOnDemandWhileWaiting(null)();
+  assert.equal(requests, 3);
+});
 
 test("UC-01 / REQ-02–03: LAS и LAZ допускаются до лимита, неверный формат отклоняется", () => {
   for (const name of ["sample.las", "sample.LAZ"]) {

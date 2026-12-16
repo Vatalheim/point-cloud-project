@@ -1,5 +1,23 @@
 import { insideRadius } from './pointGroup.js';
 
+export function renderOnDemandWhileWaiting(viewer) {
+  if (!viewer || viewer.isDestroyed()) return () => {};
+  const { scene } = viewer;
+  const previousMode = scene.requestRenderMode;
+  const previousThreshold = scene.maximumRenderTimeChange;
+  scene.requestRenderMode = true;
+  scene.maximumRenderTimeChange = Infinity;
+  scene.requestRender();
+  let restored = false;
+  return () => {
+    if (restored || viewer.isDestroyed()) return;
+    restored = true;
+    scene.requestRenderMode = previousMode;
+    scene.maximumRenderTimeChange = previousThreshold;
+    scene.requestRender();
+  };
+}
+
 export const DEFAULT_POINT_SIZE = 2;
 export const POINT_SIZES = [2, 3, 4, 5];
 

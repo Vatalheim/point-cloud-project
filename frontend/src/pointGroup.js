@@ -109,6 +109,12 @@ export async function collectGroupPoints(url, region, cloud, signal, request = f
   return points;
 }
 
+export function groupPreviewMatrix(groupModelMatrix, delta) {
+  return Matrix4.multiplyByTranslation(
+    groupModelMatrix, Cartesian3.fromArray(delta ?? [0, 0, 0]), new Matrix4(),
+  );
+}
+
 export function transformGroup(cloud, { points, region }, delta, scale) {
   const [x, y, z] = delta;
   const markers = new Map();

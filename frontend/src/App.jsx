@@ -4,10 +4,10 @@ import { describeCloudError, uploadCloud, validateCloudFile, waitForCloud } from
 import PointMoveControls from './PointMoveControls';
 import PointGroupControls from './PointGroupControls';
 import { nearestPntsPoint } from './pointMove';
-import { collectGroupPoints, insideRadius, transformGroup } from './pointGroup';
+import { collectGroupPoints, groupPreviewMatrix, insideRadius, transformGroup } from './pointGroup';
 import {
   DEFAULT_POINT_SIZE, POINT_SIZES, editCloud, focusTileset, pointStyle, resetCloudEdits, undoCloudEdit,
-  updateCloud, visiblePointCount,
+  renderOnDemandWhileWaiting, updateCloud, visiblePointCount,
 } from './cloudScene';
 
 Cesium.Ion.defaultAccessToken = 'eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJqdGkiOiIwZjE0YjBiYy1iNjZiLTQ5ZWQtOTBmOS0yODQxZjYyMGQ0ZGIiLCJpZCI6MjY5MDcsImlhdCI6MTcxMzQzOTMxMH0.O4RDeS46mL3ABENB4wHIbiFPdCj8ze1xYPUrDrRVs1Y';
@@ -21,6 +21,9 @@ export default function App() {
   const fileInput = useRef(null);
   const uploadRequest = useRef(null);
   const errorDialog = useRef(null);
+  const groupSelectionSequence = useRef(0);
+  const groupHighlights = useRef(null);
+  const groupPreview = useRef(null);
 
   // Список облаков. Теперь каждое облако хранит СВОИ удаленные и перекрашенные точки
   // { id, name, tileset, visible, color, pointCount, heightOffset, deletedSpots: [], coloredSpots: [], history: [] }
@@ -168,18 +171,25 @@ export default function App() {
   useEffect(() => {
     const viewer = viewerRef.current;
     const cloud = clouds.find(item => item.id === selectedGroup?.cloudId);
+    if (groupPreview.current?.selection !== selectedGroup) groupPreview.current = null;
     if (!viewer || !cloud?.visible) return;
-    const highlights = viewer.scene.primitives.add(new Cesium.PointPrimitiveCollection({ blendOption: Cesium.BlendOption.OPAQUE }));
+    const delta = groupPreview.current?.delta ?? null;
+    const highlights = viewer.scene.primitives.add(new Cesium.PointPrimitiveCollection({
+      blendOption: Cesium.BlendOption.OPAQUE,
+      modelMatrix: groupPreviewMatrix(cloud.tileset.modelMatrix, delta),
+    }));
+    groupHighlights.current = { selection: selectedGroup, highlights, cloud, viewer };
     for (const { position } of selectedGroup.points) {
       highlights.add({
         id: { cloudId: cloud.id, marker: { destination: position } },
-        position: Cesium.Matrix4.multiplyByPoint(cloud.tileset.modelMatrix, position, new Cesium.Cartesian3()),
+        position,
         pixelSize: Math.max(cloud.pointSize + 2, 4),
         color: Cesium.Color.YELLOW,
         disableDepthTestDistance: Number.POSITIVE_INFINITY,
       });
     }
     return () => {
+      if (groupHighlights.current?.highlights === highlights) groupHighlights.current = null;
       if (!viewer.isDestroyed()) viewer.scene.primitives.remove(highlights);
     };
   }, [clouds, selectedGroup]);
@@ -220,7 +230,9 @@ export default function App() {
           try {
             const points = await collectGroupPoints(activeCloud.tilesetUrl, region, activeCloud, controller.signal);
             if (controller.signal.aborted) return;
-            if (points.length) setSelectedGroup({ cloudId: activeCloud.id, region, points });
+            if (points.length) {
+              setSelectedGroup({ id: ++groupSelectionSequence.current, cloudId: activeCloud.id, region, points });
+            }
             setStatusMsg(points.length ? '' : 'В этом радиусе нет видимых точек.');
           } catch (error) {
             if (!controller.signal.aborted) {
@@ -330,6 +342,14 @@ export default function App() {
     setStatusMsg(message);
   };
 
+  const previewGroupTranslation = (delta) => {
+    groupPreview.current = { selection: selectedGroup, delta };
+    const entry = groupHighlights.current;
+    if (!entry || entry.selection !== selectedGroup || entry.viewer.isDestroyed()) return;
+    entry.highlights.modelMatrix = groupPreviewMatrix(entry.cloud.tileset.modelMatrix, delta);
+    entry.viewer.scene.requestRender();
+  };
+
   const applyGroupTransform = (delta, scale) => {
     if (!activeCloud?.visible || selectedGroup?.cloudId !== activeCloud.id) return;
     try {
@@ -368,6 +388,8 @@ export default function App() {
     setStatusMsg("");
     setProgress({ message: "Отправка файла…", percent: null });
     let stage = "upload";
+    // Avoid rendering unchanged frames while tiles are being generated.
+    const restoreRendering = renderOnDemandWhileWaiting(viewerRef.current);
 
     try {
       const uploadSignal = AbortSignal.any([controller.signal, AbortSignal.timeout(120_000)]);
@@ -377,6 +399,7 @@ export default function App() {
       const data = await waitForCloud(taskId, (message, percent) => {
         setProgress({ message, percent });
       }, controller.signal);
+      restoreRendering();
       stage = "render";
       setProgress({ message: "Отрисовка в сцене…", percent: 100 });
       await addCloudToScene(taskId, file.name, data.tileset_url, data.point_count || 0);
@@ -387,6 +410,7 @@ export default function App() {
       if (controller.signal.aborted) return;
       setUploadError(describeCloudError(stage, error));
     } finally {
+      restoreRendering();
       uploadRequest.current = null;
       if (!controller.signal.aborted) {
         setProgress(null);
@@ -657,7 +681,8 @@ export default function App() {
                     <span aria-hidden="true">{brushRadius}</span>
                   </label>
                   {selectedGroup && activeCloud?.visible && activeCloud.id === selectedGroup.cloudId ? (
-                    <PointGroupControls count={selectedGroup.points.length}
+                    <PointGroupControls key={selectedGroup.id} count={selectedGroup.points.length}
+                      onPreview={previewGroupTranslation}
                       onTransform={applyGroupTransform}
                       onEdit={(type, color) => saveGroupEdit(type, { ...selectedGroup.region, color },
                         type === 'delete' ? 'Группа скрыта.' : 'Группа перекрашена.')}
